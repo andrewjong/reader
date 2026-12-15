@@ -18,6 +18,7 @@ import { getTextNodeSpans } from './sdt/position-mapper';
 import { buildSDTReadAloudSegments, getSDTLang } from './read-aloud/sdt-segments';
 import { getPageBlockSpan } from '../../structured-document-text/src/pages';
 import { createSDTBlockCropProvider, SDT_BLOCK_CROP_DISPLAY_SCALE } from '../pdf/lib/sdt-block-crops';
+import { getFigureAtPoint } from '../pdf/figure-tap.mjs';
 
 let nop = () => undefined;
 
@@ -41,6 +42,9 @@ class View {
 			documentType: this._type === 'sdt' ? options.sourceType : this._type,
 			retainReader: false,
 		});
+		this._hasSDTPack = false;
+		// PDF only: tapping a figure or a table calls onFigureTap instead of onBackdropTap
+		this._figureTapEnabled = !!options.figureTap;
 
 		// This is quite hacky, but this way we enable search functionality over the existing findState
 		this._findState = {
@@ -215,7 +219,9 @@ class View {
 				onRenderAnnotationImage: this._options.onRenderAnnotationImage,
 				onSetPageLabels: this._options.onSetPageLabels || nop,
 				// PDF can delete annotations inside the view, for example by completely erasing ink.
-				onDeleteAnnotations: this._options.onDeleteAnnotations ? ids => this.deleteAnnotations(ids) : nop
+				onDeleteAnnotations: this._options.onDeleteAnnotations ? ids => this.deleteAnnotations(ids) : nop,
+				onFigureTap: this._options.onFigureTap,
+				getFigureAtPosition: position => this._getFigureAtPosition(position),
 			});
 		}
 		else if (this._type === 'epub') {
@@ -694,6 +700,16 @@ class View {
 		this._view.setContentFit?.(contentFit);
 	}
 
+	/**
+	 * Enable or disable opening figures and tables by tapping them (PDF only).
+	 * Figures are only found once an SDT pack has been set with `setSDTPack`;
+	 * until then, and while disabled, taps on them remain backdrop taps.
+	 * @param {boolean} enabled
+	 */
+	setFigureTapEnabled(enabled) {
+		this._figureTapEnabled = !!enabled;
+	}
+
 	navigate(location) {
 		this._activeView?.navigate(location);
 	}
@@ -887,6 +903,7 @@ class View {
 	// (re)creates the view.
 	setSDTPack(pack) {
 		this._sdtDocumentSession.setPack(pack);
+		this._hasSDTPack = !!pack;
 		if (this._type === 'sdt') {
 			this._initStandaloneSDTView();
 		}
@@ -894,6 +911,27 @@ class View {
 
 	async _loadSDT() {
 		return this._sdtDocumentSession.getDocument();
+	}
+
+	// Looks up the figure or table at a PDF position. Returns null instead of a promise
+	// when there is nothing to look up (figure taps are disabled or there's no SDT pack).
+	_getFigureAtPosition(position) {
+		if (!this._figureTapEnabled || !this._hasSDTPack) {
+			return null;
+		}
+		return this._findFigure(position);
+	}
+
+	// Only the tapped page is read from the SDT pack, so that reading a PDF
+	// doesn't materialize and hold its whole SDT just for figure taps
+	async _findFigure({ pageIndex, rects }) {
+		let reader = await this._sdtDocumentSession.getReader();
+		if (!reader) {
+			return null;
+		}
+		let catalog = await reader.getCatalog();
+		let blocks = await reader.getPageBlocks(pageIndex);
+		return getFigureAtPoint(catalog?.pages?.[pageIndex], blocks, pageIndex, rects[0]);
 	}
 
 	async sdtAnchorToPosition(sdtAnchor) {

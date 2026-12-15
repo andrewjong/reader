@@ -157,6 +157,8 @@ class PDFView {
 		this._onFocusAnnotation = options.onFocusAnnotation;
 		this._onBackdropTap = options.onBackdropTap;
 		this._onEdgePageTurnTap = options.onEdgePageTurnTap;
+		this._onFigureTap = options.onFigureTap;
+		this._getFigureAtPosition = options.getFigureAtPosition;
 
 		this._onTabOut = options.onTabOut;
 
@@ -218,6 +220,7 @@ class PDFView {
 		this._readAloudSentenceHighlightedPosition = null;
 		this._pointerDownTap = null;
 		this._pendingBackdropTap = null;
+		this._figureTapPending = false;
 		this._suppressCompatibilityMouseUntil = 0;
 		this._nativeTextSelection = null;
 
@@ -2153,7 +2156,7 @@ class PDFView {
 		return null;
 	}
 
-	_resolveBackdropTap(event, pageTurnDirection) {
+	_resolveBackdropTap(event, pageTurnDirection, position) {
 		if (pageTurnDirection === 'previous') {
 			this.navigateToPreviousPage();
 			this._onEdgePageTurnTap?.();
@@ -2162,18 +2165,83 @@ class PDFView {
 			this.navigateToNextPage();
 			this._onEdgePageTurnTap?.();
 		}
+		else if (!(this._onFigureTap && this._handleFigureTap(event, position))) {
+			this._onBackdropTap(event);
+		}
+	}
+
+	// A finger tap on a figure or a table opens it instead of acting as a backdrop tap.
+	// Returns whether the tap was taken.
+	_handleFigureTap(event, position) {
+		if (!position
+				|| event.pointerType !== 'touch'
+				|| this._isAnnotationToolActive()
+				|| !this._pdfRenderer
+				|| !this._getFigureAtPosition) {
+			return false;
+		}
+		// Null when there is nothing to look up, otherwise a promise of the figure at the position
+		let lookup = this._getFigureAtPosition(position);
+		if (!lookup) {
+			return false;
+		}
+		this._openFigureTap(event, lookup);
+		return true;
+	}
+
+	async _openFigureTap(event, lookup) {
+		let figure = null;
+		try {
+			figure = await lookup;
+		}
+		catch (e) {
+			console.error(e);
+		}
+		if (this._destroyed) {
+			return;
+		}
+		// Away from the figures, the tap is a regular backdrop tap
+		if (!figure) {
+			this._onBackdropTap(event);
+		}
+		// Swallow repeat taps while the figure is being rendered
+		else if (!this._figureTapPending) {
+			this._renderFigureTap(event, figure);
+		}
+	}
+
+	async _renderFigureTap(event, figure) {
+		this._figureTapPending = true;
+		let image;
+		try {
+			[image] = await this._pdfRenderer.renderRegionCrops(figure.pageIndex, [figure.rect]);
+		}
+		catch (e) {
+			console.error(e);
+		}
+		finally {
+			this._figureTapPending = false;
+		}
+		if (this._destroyed) {
+			return;
+		}
+		if (image) {
+			this._onFigureTap({ ...figure, image });
+		}
+		// Without an image, the tap is a regular backdrop tap
 		else {
 			this._onBackdropTap(event);
 		}
 	}
 
-	_scheduleBackdropTap(event, pageTurnDirection) {
+	_scheduleBackdropTap(event, pageTurnDirection, position) {
 		this._clearPendingBackdropTap(true);
 		let tap = {
 			x: event.clientX,
 			y: event.clientY,
 			time: Date.now(),
-			callback: () => this._resolveBackdropTap(event, pageTurnDirection),
+			// The first tap of a failed double tap is a regular backdrop tap, not a figure tap
+			callback: () => this._resolveBackdropTap(event, pageTurnDirection, tap.doubleTap ? null : position),
 		};
 		tap.timeout = this._iframeWindow.setTimeout(() => {
 			if (this._pendingBackdropTap === tap) {
@@ -3521,6 +3589,7 @@ class PDFView {
 		}
 		if (doubleTap) {
 			this._iframeWindow.clearTimeout(this._pendingBackdropTap.timeout);
+			this._pendingBackdropTap.doubleTap = true;
 		}
 
 		// Prevent double-click word highlight on triple-click
@@ -4506,10 +4575,10 @@ class PDFView {
 		}
 		else if (handleBackdropTap) {
 			if (this._options.platform === 'android' && event.pointerType === 'touch') {
-				this._scheduleBackdropTap(event, pageTurnDirection);
+				this._scheduleBackdropTap(event, pageTurnDirection, position);
 			}
 			else {
-				this._resolveBackdropTap(event, pageTurnDirection);
+				this._resolveBackdropTap(event, pageTurnDirection, position);
 			}
 		}
 		this._pointerDownTap = null;

@@ -1385,6 +1385,280 @@ test('Android backdrop taps wait for a possible second tap', (t) => {
 	assert.equal(view._pendingBackdropTap, null);
 });
 
+const FIGURE_IMAGE = 'data:image/png;base64,AAAA';
+
+function createFigureTapView(render = async () => [FIGURE_IMAGE]) {
+	let figure = { type: 'image', pageIndex: 0, rect: [94, 294, 406, 506] };
+	let calls = { backdrop: 0, figures: [], renders: [], pageTurns: 0 };
+	let view = withPenState({
+		_tool: { type: 'pointer' },
+		_destroyed: false,
+		_figureTapPending: false,
+		_pdfRenderer: {
+			renderRegionCrops(pageIndex, rects) {
+				calls.renders.push([pageIndex, rects]);
+				return render();
+			},
+		},
+		// Only the first page has a figure
+		_getFigureAtPosition: async position => (position.pageIndex === 0 ? figure : null),
+		_onFigureTap: params => calls.figures.push(params),
+		_onBackdropTap: () => calls.backdrop++,
+		navigateToNextPage: () => calls.pageTurns++,
+		navigateToPreviousPage: () => calls.pageTurns++,
+	});
+	return {
+		calls,
+		figure,
+		view,
+		event: { pointerType: 'touch' },
+		position: { pageIndex: 0, rects: [[250, 400, 250, 400]] },
+	};
+}
+
+function flushPromises() {
+	return new Promise(resolve => setImmediate(resolve));
+}
+
+test('A finger tap on a PDF figure opens it instead of toggling the interface', async () => {
+	let { calls, event, figure, position, view } = createFigureTapView();
+	view._resolveBackdropTap(event, null, position);
+	// The figure is looked up first
+	assert.deepEqual(calls.renders, []);
+	await flushPromises();
+	assert.deepEqual(calls.renders, [[0, [figure.rect]]]);
+	assert.deepEqual(calls.figures, [{
+		type: 'image',
+		pageIndex: 0,
+		rect: [94, 294, 406, 506],
+		image: FIGURE_IMAGE,
+	}]);
+	assert.equal(calls.backdrop, 0);
+	assert.equal(view._figureTapPending, false);
+});
+
+test('PDF taps away from a figure remain backdrop taps', async (t) => {
+	let errors = t.mock.method(console, 'error', () => {});
+	let { calls, event, position, view } = createFigureTapView();
+	view._resolveBackdropTap(event, null, { pageIndex: 1, rects: [[250, 400, 250, 400]] });
+	// Once the lookup has found no figure
+	assert.equal(calls.backdrop, 0);
+	await flushPromises();
+	assert.equal(calls.backdrop, 1);
+	// A tap outside the pages has no position
+	view._resolveBackdropTap(event, null, null);
+	view._resolveBackdropTap(event, null);
+	assert.equal(calls.backdrop, 3);
+	// Without figures to look up (figure taps are disabled or the document has no SDT), nothing is awaited
+	view._getFigureAtPosition = () => null;
+	view._resolveBackdropTap(event, null, position);
+	assert.equal(calls.backdrop, 4);
+
+	let failure = new Error('lookup failed');
+	view._getFigureAtPosition = () => Promise.reject(failure);
+	view._resolveBackdropTap(event, null, position);
+	await flushPromises();
+	assert.equal(calls.backdrop, 5);
+	assert.deepEqual(errors.mock.calls.map(call => call.arguments), [[failure]]);
+	assert.deepEqual(calls.renders, []);
+	assert.deepEqual(calls.figures, []);
+});
+
+test('A PDF figure tap falls back to a backdrop tap when the figure cannot be rendered', async (t) => {
+	let errors = t.mock.method(console, 'error', () => {});
+	let failure = new Error('render failed');
+	let renders = [
+		async () => [''],
+		async () => [],
+		async () => {
+			throw failure;
+		},
+		() => {
+			throw failure;
+		},
+	];
+	for (let render of renders) {
+		let { calls, event, position, view } = createFigureTapView(render);
+		view._resolveBackdropTap(event, null, position);
+		await flushPromises();
+		assert.equal(calls.backdrop, 1);
+		assert.equal(calls.renders.length, 1);
+		assert.deepEqual(calls.figures, []);
+		assert.equal(view._figureTapPending, false);
+	}
+	assert.deepEqual(errors.mock.calls.map(call => call.arguments), [[failure], [failure]]);
+});
+
+test('PDF figure taps are limited to finger input without an annotation tool', async () => {
+	let cases = [
+		['pen input', ({ event }) => event.pointerType = 'pen'],
+		['mouse input', ({ event }) => event.pointerType = 'mouse'],
+		['highlight tool', ({ view }) => view._tool = { type: 'highlight' }],
+		['ink tool', ({ view }) => view._tool = { type: 'ink' }],
+		['uninitialized renderer', ({ view }) => view._pdfRenderer = undefined],
+		['missing figure lookup', ({ view }) => view._getFigureAtPosition = undefined],
+		['unsupported embedder', ({ view }) => view._onFigureTap = undefined],
+	];
+	for (let [name, mutate] of cases) {
+		let fixture = createFigureTapView();
+		mutate(fixture);
+		fixture.view._resolveBackdropTap(fixture.event, null, fixture.position);
+		await flushPromises();
+		assert.equal(fixture.calls.backdrop, 1, name);
+		assert.deepEqual(fixture.calls.renders, [], name);
+		assert.deepEqual(fixture.calls.figures, [], name);
+	}
+
+	// The hand tool is not an annotation tool
+	let { calls, event, position, view } = createFigureTapView();
+	view._tool = { type: 'hand' };
+	view._resolveBackdropTap(event, null, position);
+	await flushPromises();
+	assert.equal(calls.backdrop, 0);
+	assert.equal(calls.figures.length, 1);
+});
+
+test('Android PDF edge taps over a figure still turn the page', async () => {
+	for (let direction of ['previous', 'next']) {
+		let { calls, event, position, view } = createFigureTapView();
+		view._resolveBackdropTap(event, direction, position);
+		await flushPromises();
+		assert.deepEqual(calls, { backdrop: 0, figures: [], renders: [], pageTurns: 1 });
+	}
+});
+
+test('Repeat taps are swallowed while a PDF figure is being rendered', async () => {
+	let rendering = Promise.withResolvers();
+	let { calls, event, position, view } = createFigureTapView(() => rendering.promise);
+	view._resolveBackdropTap(event, null, position);
+	view._resolveBackdropTap(event, null, position);
+	view._resolveBackdropTap(event, null, position);
+	await flushPromises();
+	assert.equal(calls.renders.length, 1);
+	assert.equal(calls.backdrop, 0);
+	// Taps elsewhere keep working
+	view._resolveBackdropTap(event, null, { pageIndex: 1, rects: [[250, 400, 250, 400]] });
+	await flushPromises();
+	assert.equal(calls.backdrop, 1);
+
+	rendering.resolve([FIGURE_IMAGE]);
+	await flushPromises();
+	assert.equal(calls.figures.length, 1);
+	assert.equal(calls.backdrop, 1);
+
+	rendering = Promise.withResolvers();
+	view._resolveBackdropTap(event, null, position);
+	await flushPromises();
+	assert.equal(calls.renders.length, 2);
+	// Nothing is reported once the view is destroyed
+	view._destroyed = true;
+	rendering.resolve([FIGURE_IMAGE]);
+	await flushPromises();
+	assert.equal(calls.figures.length, 1);
+	assert.equal(calls.backdrop, 1);
+	assert.equal(view._figureTapPending, false);
+
+	// Including while the figure is still being looked up
+	view._resolveBackdropTap(event, null, position);
+	view._resolveBackdropTap(event, null, { pageIndex: 1, rects: [[250, 400, 250, 400]] });
+	await flushPromises();
+	assert.equal(calls.renders.length, 2);
+	assert.equal(calls.backdrop, 1);
+});
+
+function createFigureDoubleTapView(handleDoubleTapZoom = () => true) {
+	let fixture = createPointerView();
+	let figure = { type: 'table', pageIndex: 0, rect: [94, 294, 406, 506] };
+	let position = { pageIndex: 0, rects: [[250, 400, 250, 400]] };
+	let calls = { backdrop: 0, figures: [], lookups: [], zooms: 0 };
+	fixture.setPosition(position);
+	Object.assign(fixture.view, {
+		_destroyed: false,
+		_figureTapPending: false,
+		_scrolling: false,
+		_suppressCompatibilityMouseUntil: 0,
+		_iframeWindow: {
+			setTimeout,
+			clearTimeout,
+			getSelection: () => ({ removeAllRanges() {} }),
+		},
+		_shouldHandleBackdropTap: PDFView.prototype._shouldHandleBackdropTap,
+		_isDoubleTapCandidate: PDFView.prototype._isDoubleTapCandidate,
+		_handleDoubleTapZoom: () => {
+			calls.zooms++;
+			return handleDoubleTapZoom();
+		},
+		_pdfRenderer: { renderRegionCrops: async () => [FIGURE_IMAGE] },
+		_getFigureAtPosition: async (tapPosition) => {
+			calls.lookups.push(tapPosition);
+			return figure;
+		},
+		_onFigureTap: params => calls.figures.push(params),
+		_onBackdropTap: () => calls.backdrop++,
+		getActionAtPosition: () => ({
+			action: { type: 'none', triggered: false },
+			selectAnnotations: [],
+		}),
+		getSelectableAnnotations: () => [],
+	});
+	// The finger can be released away from where it landed
+	let tap = (release = {}) => {
+		let event = createPointerEvent();
+		PDFView.prototype._handlePointerDown.call(fixture.view, event);
+		PDFView.prototype._handlePointerUp.call(fixture.view, { ...event, ...release });
+	};
+	return { calls, figure, position, tap, view: fixture.view };
+}
+
+test('Android PDF figure taps wait for a possible second tap and never follow a double-tap zoom', async (t) => {
+	t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });
+	let { calls, figure, position, tap } = createFigureDoubleTapView();
+
+	tap();
+	t.mock.timers.tick(299);
+	await flushPromises();
+	assert.deepEqual(calls.lookups, []);
+	t.mock.timers.tick(1);
+	// The figure is looked up at the position of the tap
+	assert.deepEqual(calls.lookups, [position]);
+	await flushPromises();
+	assert.deepEqual(calls.figures, [{ ...figure, image: FIGURE_IMAGE }]);
+	assert.equal(calls.backdrop, 0);
+
+	tap();
+	t.mock.timers.tick(100);
+	tap();
+	t.mock.timers.tick(300);
+	await flushPromises();
+	assert.equal(calls.zooms, 1);
+	assert.equal(calls.lookups.length, 1);
+	assert.equal(calls.figures.length, 1);
+	assert.equal(calls.backdrop, 0);
+});
+
+test('A failed double tap on a PDF figure remains a backdrop tap', async (t) => {
+	t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });
+	let cases = [
+		// The second tap moves too far to count as a tap
+		['moved second tap', undefined, { clientX: 14, clientY: 12 }, 0],
+		['declined zoom', () => false, undefined, 1],
+	];
+	for (let [name, handleDoubleTapZoom, release, zooms] of cases) {
+		let { calls, tap, view } = createFigureDoubleTapView(handleDoubleTapZoom);
+		tap();
+		t.mock.timers.tick(100);
+		tap(release);
+		assert.equal(calls.backdrop, 1, name);
+		assert.equal(view._pendingBackdropTap, null, name);
+		t.mock.timers.tick(300);
+		await flushPromises();
+		assert.equal(calls.zooms, zooms, name);
+		assert.deepEqual(calls.lookups, [], name);
+		assert.deepEqual(calls.figures, [], name);
+		assert.equal(calls.backdrop, 1, name);
+	}
+});
+
 test('Text selection extends to where a dragging pointer is released', () => {
 	let { getSelectionRanges } = selectionModule;
 	let chars = [...'abcdef'].map((c, i) => ({

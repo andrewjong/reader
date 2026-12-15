@@ -28,6 +28,7 @@ export default class FakeView {
 		return true;
 	}
 	setTool(tool) { this._record('setTool', tool); }
+	setFigureTapEnabled(enabled) { this._record('setFigureTapEnabled', enabled); }
 	addAnnotation(annotation) { this._record('addAnnotation', annotation); }
 	updateAnnotations(annotations) { this._record('updateAnnotations', annotations); }
 	deleteAnnotations(ids) { this._record('deleteAnnotations', ids); }
@@ -144,6 +145,32 @@ test('Android view creation exposes every PDF UI callback through the host port'
 	assert.deepEqual(textEvents(), []);
 	view.options.onDeleteAnnotations(['A']);
 	assert.deepEqual(textEvents(), [{ event: 'onDeleteAnnotations', params: { ids: ['A'] } }]);
+});
+
+test('Android figure taps follow the app setting and keep the image out of the log', () => {
+	assert.equal(createView().options.figureTap, undefined);
+	let view = createView({ figureTap: true });
+	assert.equal(view.options.figureTap, true);
+
+	window.setFigureTapEnabled({ enabled: false });
+	window.setFigureTapEnabled({ enabled: true });
+	assert.deepEqual(view.calls, [
+		['setFigureTapEnabled', false],
+		['setFigureTapEnabled', true],
+	]);
+
+	portMessages = [];
+	let figure = {
+		type: 'table',
+		pageIndex: 3,
+		rect: [94, 294, 406, 506],
+		image: 'data:image/png;base64,AAAA',
+	};
+	view.options.onFigureTap(figure);
+	assert.deepEqual(portMessages, [{
+		handlerName: 'textHandler',
+		message: { event: 'onFigureTap', params: figure },
+	}]);
 });
 
 test('Android annotation selection preserves host ordering and inline-editing focus', () => {

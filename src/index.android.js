@@ -154,6 +154,10 @@ window.createView = (encodedOptions) => {
 		onBackdropTap: () => {
 			postMessage('onBackdropTap');
 		},
+		// A figure or a table was tapped (see setFigureTapEnabled). `image` is a PNG data URL of the page region `rect`.
+		onFigureTap: ({ type, pageIndex, rect, image }) => {
+			postMessage('onFigureTap', { type, pageIndex, rect, image });
+		},
 		onEdgePageTurnTap: () => {
 			postMessage('onEdgePageTurnTap');
 		}
@@ -177,6 +181,13 @@ window.fitToContent = (options) => {
 window.setContentFit = (options) => {
 	log("Set content fit: " + JSON.stringify(options));
 	window._view.setContentFit(options);
+};
+
+// Enables/disables opening PDF figures and tables with a tap, also set initially with the `figureTap` option of
+// createView. A tapped figure is reported with onFigureTap instead of onBackdropTap. Requires the SDT pack.
+window.setFigureTapEnabled = (options) => {
+	log("Set figure tap enabled: " + options.enabled);
+	window._view.setFigureTapEnabled(options.enabled);
 };
 
 window.setTool = (options) => {

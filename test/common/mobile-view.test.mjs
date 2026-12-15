@@ -3,6 +3,13 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
+
+import { packStructuredDocumentText } from '../../structured-document-text/src/pack/writer.js';
+import {
+	openStructuredDocumentTextPack,
+	SDT_SCHEMA_VERSION,
+} from '../../structured-document-text/src/read.js';
 
 let pdfViewSource = `
 export default class FakePDFView {
@@ -55,10 +62,15 @@ export class SDTDocumentSession {
 	constructor(options) {
 		this.options = options;
 		this.pack = null;
+		this.loads = 0;
 		globalThis.__mobileSDTDocumentSession = this;
 	}
 	setPack(pack) { this.pack = pack; }
-	getDocument() { return Promise.resolve(globalThis.__mobileSDTDocument ?? null); }
+	getDocument() {
+		this.loads++;
+		return Promise.resolve(globalThis.__mobileSDTDocument ?? null);
+	}
+	getReader() { return Promise.resolve(globalThis.__mobileSDTReader ?? null); }
 }
 `;
 
@@ -222,6 +234,65 @@ test('mobile View stores SDT packs in its shared document session', async () => 
 	view.setSDTPack(pack);
 	assert.equal(sdtDocumentSession.pack, pack);
 	assert.equal(await view._loadSDT(), document);
+});
+
+const SDT_PACK = { bytes: new Uint8Array([1]), packVersion: 1, schemaMajorVersion: 1 };
+// Inside the image block of createStandaloneSDT()
+const FIGURE_POSITION = { pageIndex: 1, rects: [[200, 300, 200, 300]] };
+const FIGURE = { type: 'image', pageIndex: 1, rect: [94, 194, 306, 406] };
+
+function openSDTPackReader(structure) {
+	let bytes = packStructuredDocumentText({
+		schemaVersion: SDT_SCHEMA_VERSION,
+		metadata: {
+			processor: { type: 'pdf', version: 1 },
+			dateCreated: '2000-01-01T00:00:00.000Z',
+			source: { hash: '0123456789abcdef0123456789abcdef' },
+		},
+		...structure,
+	}, { deflate: bytes => deflateRawSync(bytes) });
+	return openStructuredDocumentTextPack(bytes, { inflate: bytes => inflateRawSync(bytes) });
+}
+
+test('mobile PDF View finds tapped figures in the SDT pack without materializing it', async () => {
+	globalThis.__mobileSDTReader = await openSDTPackReader(createStandaloneSDT().structure);
+	let onFigureTap = () => {};
+	let { pdfView, sdtDocumentSession, view } = createMobileView({ figureTap: true, onFigureTap });
+	let { getFigureAtPosition } = pdfView.options;
+	assert.equal(pdfView.options.onFigureTap, onFigureTap);
+	// Without the SDT pack there is nothing to look up, and a tap on a figure is a backdrop tap
+	assert.equal(getFigureAtPosition(FIGURE_POSITION), null);
+
+	view.setSDTPack(SDT_PACK);
+	assert.deepEqual(await getFigureAtPosition(FIGURE_POSITION), FIGURE);
+	assert.equal(await getFigureAtPosition({ pageIndex: 1, rects: [[50, 50, 50, 50]] }), null);
+	assert.equal(await getFigureAtPosition({ pageIndex: 0, rects: [[200, 300, 200, 300]] }), null);
+	assert.equal(await getFigureAtPosition({ pageIndex: 2, rects: [[200, 300, 200, 300]] }), null);
+	assert.equal(sdtDocumentSession.loads, 0);
+
+	view.setFigureTapEnabled(false);
+	assert.equal(getFigureAtPosition(FIGURE_POSITION), null);
+	view.setFigureTapEnabled(true);
+	assert.deepEqual(await getFigureAtPosition(FIGURE_POSITION), FIGURE);
+
+	// The pack can't be read
+	globalThis.__mobileSDTReader = null;
+	assert.equal(await getFigureAtPosition(FIGURE_POSITION), null);
+	// The pack is taken away
+	view.setSDTPack(null);
+	assert.equal(getFigureAtPosition(FIGURE_POSITION), null);
+	assert.equal(sdtDocumentSession.loads, 0);
+});
+
+test('mobile PDF View looks up figures only while figure taps are enabled', async () => {
+	globalThis.__mobileSDTReader = await openSDTPackReader(createStandaloneSDT().structure);
+	let { pdfView, view } = createMobileView({ onFigureTap() {} });
+	let { getFigureAtPosition } = pdfView.options;
+	view.setSDTPack(SDT_PACK);
+	assert.equal(getFigureAtPosition(FIGURE_POSITION), null);
+	view.setFigureTapEnabled(true);
+	assert.deepEqual(await getFigureAtPosition(FIGURE_POSITION), FIGURE);
+	globalThis.__mobileSDTReader = null;
 });
 
 test('mobile View recreates a password-protected PDF when no active request can resume', () => {
