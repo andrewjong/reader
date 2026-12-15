@@ -1221,6 +1221,248 @@ test('Desktop platforms and unsupported scroll modes use plain PDF.js positionin
 	}
 });
 
+// Portrait pages fitted to the width of a landscape viewport, which shows the
+// content of a page between 200 and 1400 px below the page top
+function createWidthFitPageTurnView(options) {
+	let fixture = createEdgePageTurnView({ pageCount: 5, ...options });
+	let { pdfViewer, view } = fixture;
+	let { container } = pdfViewer;
+	Object.assign(container, { clientWidth: 1600, clientHeight: 800 });
+	view._appliedContentFit = {
+		margin: 0.05,
+		bounds: [0.12, 0.1, 0.88, 0.9],
+		scale: pdfViewer.currentScale,
+		width: 1600,
+		height: 800,
+		widthOnly: true,
+		scrollMode: pdfViewer.scrollMode,
+	};
+	let show = (pageNumber, top) => {
+		let { div } = pdfViewer.getPageView(pageNumber - 1);
+		pdfViewer.currentPageNumber = pageNumber;
+		container.scrollLeft = div.offsetLeft + 200;
+		container.scrollTop = div.offsetTop + top;
+	};
+	let getPosition = () => {
+		let { div } = pdfViewer.getPageView(pdfViewer.currentPageNumber - 1);
+		return [pdfViewer.currentPageNumber, container.scrollLeft - div.offsetLeft, container.scrollTop - div.offsetTop];
+	};
+	show(2, 200);
+	return { ...fixture, show, getPosition };
+}
+
+test('Android edge taps step through a width-fitted page before turning to the top of the next one', async () => {
+	let { calls, view, getPosition } = createWidthFitPageTurnView();
+	let positions = [];
+	for (let i = 0; i < 4; i++) {
+		await view._navigateToAdjacentPage(1);
+		positions.push(getPosition());
+	}
+	assert.deepEqual(positions, [[2, 200, 920], [2, 200, 1400], [3, 200, 200], [3, 200, 920]]);
+	assert.equal(calls.next, 1);
+	assert.equal(view._pendingPageTurn, null);
+});
+
+test('Android edge taps step back through a width-fitted page before turning to the bottom of the previous one', async () => {
+	let { calls, view, show, getPosition } = createWidthFitPageTurnView();
+	show(2, 1400);
+	let positions = [];
+	for (let i = 0; i < 4; i++) {
+		await view._navigateToAdjacentPage(-1);
+		positions.push(getPosition());
+	}
+	assert.deepEqual(positions, [[2, 200, 680], [2, 200, 200], [1, 200, 1400], [1, 200, 680]]);
+	assert.equal(calls.previous, 1);
+});
+
+test('Android edge taps turn whole pages and preserve pan away from a width-only fit', async () => {
+	for (let change of [
+		viewer => viewer.currentScale = 3,
+		(viewer, view) => view._appliedContentFit.widthOnly = false,
+		// Fitted in vertical scroll mode, before switching to horizontal
+		(viewer, view) => view._appliedContentFit.scrollMode = 0,
+		(viewer, view) => view._appliedContentFit = null,
+	]) {
+		let { calls, pdfViewer, view, show, getPosition } = createWidthFitPageTurnView();
+		change(pdfViewer, view);
+		show(2, 500);
+		await view._navigateToAdjacentPage(1);
+		assert.deepEqual(getPosition(), [3, 200, 500]);
+		await view._navigateToAdjacentPage(-1);
+		assert.deepEqual(getPosition(), [2, 200, 500]);
+		assert.deepEqual([calls.next, calls.previous], [1, 1]);
+	}
+});
+
+test('Android edge taps turn the page from where a width-only fit put it, also after the bars hide', async () => {
+	let { calls, pdfViewer, view, getPosition } = createWidthFitPageTurnView();
+	pdfViewer.container.clientHeight = 900;
+	await view._navigateToAdjacentPage(-1);
+	assert.deepEqual(getPosition(), [1, 200, 1300]);
+	await view._navigateToAdjacentPage(1);
+	assert.deepEqual(getPosition(), [2, 200, 200]);
+	assert.deepEqual([calls.next, calls.previous], [1, 1]);
+});
+
+test('Vertical scrolling ignores the width-only fit for page turns and jumps', async () => {
+	let { calls, view, show, getPosition } = createWidthFitPageTurnView({ scrollMode: 0 });
+	show(2, 900);
+	await view._navigateToAdjacentPage(1);
+	assert.deepEqual(getPosition(), [3, 0, 0]);
+	assert.equal(calls.next, 1);
+	show(2, 900);
+	await view._navigateToPage({ pageIndex: 3 });
+	assert.deepEqual(getPosition(), [4, 200, 900]);
+});
+
+test('Edge taps queued behind a cold page turn step through the width-fitted destination', async () => {
+	for (let [queued, position, turns] of [
+		[[1, 1], [3, 200, 1400], [1, 0]],
+		// Back at the bottom of the page the reader left
+		[[-1], [2, 200, 1400], [1, 1]],
+	]) {
+		let { calls, pdfViewer, view, show, getPosition } = createWidthFitPageTurnView();
+		show(2, 1400);
+		pdfViewer.getPageView(2).pdfPage = null;
+		let load = Promise.withResolvers();
+		pdfViewer.pdfDocument = { getPage: () => load.promise };
+		let navigation = view._navigateToAdjacentPage(1);
+		for (let direction of queued) {
+			view._navigateToAdjacentPage(direction);
+		}
+		assert.deepEqual(getPosition(), [2, 200, 1400]);
+		assert.equal(calls.next, 0);
+		load.resolve({});
+		await navigation;
+		assert.deepEqual(getPosition(), position);
+		assert.deepEqual([calls.next, calls.previous], turns);
+		assert.equal(view._pendingPageTurn, null);
+	}
+});
+
+test('Edge taps stop at the content ends of the first and last width-fitted pages', async () => {
+	let { calls, view, show, getPosition } = createWidthFitPageTurnView();
+	for (let [pageNumber, direction, top, end] of [[1, -1, 920, 200], [5, 1, 680, 1400]]) {
+		show(pageNumber, top);
+		await view._navigateToAdjacentPage(direction);
+		assert.deepEqual(getPosition(), [pageNumber, 200, end]);
+		await view._navigateToAdjacentPage(direction);
+		assert.deepEqual(getPosition(), [pageNumber, 200, end]);
+	}
+	assert.deepEqual([calls.next, calls.previous], [0, 0]);
+});
+
+test('Page jumps in a width-only fit start at the top of the content of another page', async () => {
+	let { view, show, getPosition } = createWidthFitPageTurnView();
+	show(2, 920);
+	await view._navigateToPage({ pageIndex: 3 });
+	assert.deepEqual(getPosition(), [4, 200, 200]);
+	show(4, 920);
+	await view._navigateToPage({ pageIndex: 3 });
+	assert.deepEqual(getPosition(), [4, 200, 920]);
+});
+
+// A letter page whose content, without margins, is 612 x 792 px at scale 1
+function createContentFitView({ scrollMode = 1, clientWidth, clientHeight }) {
+	let scale = 1;
+	let div = { offsetLeft: 9, offsetTop: 9, clientLeft: 0, clientTop: 0, clientWidth: 816, clientHeight: 1056 };
+	let pdfViewer = {
+		pdfDocument: {},
+		currentPageNumber: 1,
+		scrollMode,
+		spreadMode: 0,
+		container: { scrollLeft: 0, scrollTop: 0, clientWidth, clientHeight },
+		getPageView: () => ({ div }),
+		get currentScale() {
+			return scale;
+		},
+		set currentScale(value) {
+			scale = value;
+			Object.assign(div, { clientWidth: 816 * value, clientHeight: 1056 * value });
+		},
+	};
+	let fits = [];
+	let view = {
+		_iframeWindow: {
+			PDFViewerApplication: { pdfViewer },
+			requestAnimationFrame: callback => callback(),
+		},
+		_contentFit: { margin: 0 },
+		_contentBoundsPromise: Promise.resolve([0.125, 0.125, 0.875, 0.875]),
+		_cancelPendingPageTurn: PDFView.prototype._cancelPendingPageTurn,
+		_isAtContentFit: PDFView.prototype._isAtContentFit,
+		_handleContentFitResize: PDFView.prototype._handleContentFitResize,
+		fitToContent(options) {
+			fits.push(PDFView.prototype.fitToContent.call(this, options));
+			return fits.at(-1);
+		},
+	};
+	// Resize the viewport and wait for a refit, if any
+	let resize = async (width, height) => {
+		Object.assign(pdfViewer.container, { clientWidth: width, clientHeight: height });
+		view._handleContentFitResize();
+		await fits.at(-1);
+	};
+	return { pdfViewer, view, fits, resize };
+}
+
+test('Fit to Content fits the width in landscape and returns to both dimensions in portrait', async () => {
+	let { pdfViewer, view, fits, resize } = createContentFitView({ clientWidth: 918, clientHeight: 1224 });
+	let { container } = pdfViewer;
+	await view.fitToContent({ margin: 0 });
+	assert.equal(pdfViewer.currentScale, 1.5);
+	assert.equal(view._appliedContentFit.widthOnly, false);
+	assert.deepEqual([container.scrollLeft, container.scrollTop], [9 + 153, 9 + 180]);
+
+	// Turned to landscape: the content fills the width, from its top
+	await resize(1224, 800);
+	assert.equal(pdfViewer.currentScale, 2);
+	assert.equal(view._appliedContentFit.widthOnly, true);
+	assert.equal(view._appliedContentFit.scrollMode, 1);
+	assert.deepEqual([container.scrollLeft, container.scrollTop], [9 + 204, 9 + 264]);
+	assert.equal(fits.length, 2);
+
+	// Reading down the page keeps the fit, and the bars hiding doesn't redo it
+	container.scrollTop += 500;
+	assert.equal(view._isAtContentFit(), true);
+	await resize(1224, 918);
+	assert.equal(fits.length, 2);
+	// Nor do the bars hiding next to a sidebar, which closes after them
+	await resize(1224, 800);
+	await resize(892, 800);
+	await resize(892, 918);
+	await resize(1224, 918);
+	assert.equal(fits.length, 2);
+	// Fitting again keeps the reading position
+	await view.fitToContent({ margin: 0 });
+	assert.equal(container.scrollTop, 9 + 264 + 500);
+	container.scrollLeft += 50;
+	assert.equal(view._isAtContentFit(), false);
+
+	// Turned back to portrait
+	await resize(918, 1224);
+	assert.equal(pdfViewer.currentScale, 1.5);
+	assert.equal(view._appliedContentFit.widthOnly, false);
+	assert.deepEqual([container.scrollLeft, container.scrollTop], [9 + 153, 9 + 180]);
+	container.scrollTop += 100;
+	assert.equal(view._isAtContentFit(), false);
+});
+
+test('Fit to Content in vertical scrolling fits the width and ignores height changes', async () => {
+	let { pdfViewer, view, fits, resize } = createContentFitView({ scrollMode: 0, clientWidth: 918, clientHeight: 1000 });
+	await view.fitToContent({ margin: 0, alignTop: true });
+	assert.equal(pdfViewer.currentScale, 1.5);
+	assert.equal(view._appliedContentFit.widthOnly, true);
+	assert.equal(pdfViewer.container.scrollTop, 9 + 198);
+	// The bars hiding
+	await resize(918, 1224);
+	assert.equal(fits.length, 1);
+	// Turned to landscape
+	await resize(1224, 918);
+	assert.equal(fits.length, 2);
+	assert.equal(pdfViewer.currentScale, 2);
+});
+
 test('Android PDF edge taps turn horizontal pages and preserve zoom', () => {
 	let { calls, pdfViewer, view } = createEdgePageTurnView();
 	PDFView.prototype._resolveBackdropTap.call(view, {}, 'previous');

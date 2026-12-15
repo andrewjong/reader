@@ -25,6 +25,17 @@ const FOOTER_MAX_WIDTH = 0.25;
 const MAX_TRIMMED_BANDS_PER_SIDE = 2;
 // With at least this many sampled pages, one outlier per edge is ignored
 const OUTLIER_MIN_SAMPLES = 5;
+// In a landscape viewport, a fit to both dimensions that leaves the content
+// narrower than this share of the width it could fill is replaced by a fit to the width
+const WIDTH_ONLY_MAX_FILL = 0.8;
+// Scroll offsets within this many CSS pixels count as the same
+const OFFSET_TOLERANCE = 2;
+// An edge tap scrolls a page fitted to the width by this share of the viewport,
+// so the last lines stay on screen
+const PAGE_STEP = 0.9;
+// When no more than this share of the viewport remains, the tap scrolls to the
+// end of the content
+const PAGE_STEP_MAX = 0.95;
 
 function isInk(data, index) {
 	return data[index] < INK_THRESHOLD
@@ -242,6 +253,21 @@ export function getContentFitScale({
 	return targetScale;
 }
 
+/**
+ * Whether to fit the content width alone, because fitting both dimensions in a
+ * landscape viewport would shrink a tall page to the viewport height
+ *
+ * @param {Object} options Same as for getContentFitScale(), without `fitHeight`
+ */
+export function isContentFitWidthOnly(options) {
+	if (!(options.viewportWidth > options.viewportHeight)) {
+		return false;
+	}
+	let widthScale = getContentFitScale({ ...options, fitHeight: false });
+	let bothScale = getContentFitScale({ ...options, fitHeight: true });
+	return !!widthScale && bothScale < widthScale * WIDTH_ONLY_MAX_FILL;
+}
+
 export function getContentFitMarginPx(margin, viewportWidth, viewportHeight) {
 	return Math.max(0, margin || 0) * Math.min(viewportWidth, viewportHeight);
 }
@@ -261,5 +287,59 @@ export function getContentFitOffset(start, end, pageSize, viewportSize) {
  */
 export function isContentFitOffset(offset, start, end, pageSize, viewportSize) {
 	return pageSize <= viewportSize
-		|| Math.abs(offset - getContentFitOffset(start, end, pageSize, viewportSize)) <= 2;
+		|| Math.abs(offset - getContentFitOffset(start, end, pageSize, viewportSize)) <= OFFSET_TOLERANCE;
+}
+
+/**
+ * Get the scroll offsets within the page that put the start (`min`) and the end
+ * (`max`) of the content on screen along one axis, with `marginPx` around it,
+ * constrained to the page
+ *
+ * @returns {{ min: number, max: number }}
+ */
+export function getContentFitScrollRange(start, end, pageSize, viewportSize, marginPx = 0) {
+	let limit = Math.max(0, pageSize - viewportSize);
+	let min = Math.max(0, Math.min(start * pageSize - marginPx, limit));
+	let max = Math.max(min, Math.min(end * pageSize + marginPx - viewportSize, limit));
+	return { min, max };
+}
+
+/**
+ * Get the scroll offset within the page that an edge tap moves to along one axis
+ *
+ * @param {number} offset Current scroll offset within the page
+ * @param {number} direction 1 for forward, -1 for back
+ * @param {number} min Scroll range from getContentFitScrollRange()
+ * @param {number} max
+ * @param {number} viewportSize
+ * @returns {number | null} Null at the end of the content, where the tap turns the page
+ */
+export function getContentFitStep(offset, direction, min, max, viewportSize) {
+	let remaining = direction > 0 ? max - offset : offset - min;
+	if (!(remaining > OFFSET_TOLERANCE) || !(viewportSize > 0)) {
+		return null;
+	}
+	if (remaining <= viewportSize * PAGE_STEP_MAX) {
+		return direction > 0 ? max : min;
+	}
+	return offset + direction * viewportSize * PAGE_STEP;
+}
+
+/**
+ * Whether the viewport has outgrown an applied fit, which then has to be redone
+ *
+ * @param {{ width: number, height: number, widthOnly: boolean, seenWidth?: number }} fit
+ *     Viewport size the fit was applied at, whether the height was left out of it,
+ *     and the viewport width at the last resize that kept the fit, if any
+ * @param {number} viewportWidth Current viewport size
+ * @param {number} viewportHeight
+ */
+export function isContentFitOutgrown({ width, height, widthOnly, seenWidth = width }, viewportWidth, viewportHeight) {
+	if (viewportWidth > width + 1) {
+		return true;
+	}
+	// A fit of the width alone only follows the height when the width shrank
+	// with it, i.e. the device was turned back to portrait. A sidebar that
+	// narrowed the viewport before the bars hid isn't that
+	return viewportHeight > height + 1 && (!widthOnly || viewportWidth < seenWidth - 1);
 }

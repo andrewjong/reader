@@ -4,9 +4,13 @@ import {
 	combineBounds,
 	getContentFitOffset,
 	getContentFitScale,
+	getContentFitScrollRange,
+	getContentFitStep,
 	getInkBounds,
 	getSamplePageIndexes,
 	isContentFitOffset,
+	isContentFitOutgrown,
+	isContentFitWidthOnly,
 } from '../../src/pdf/content-fit.mjs';
 
 const WIDTH = 400;
@@ -171,4 +175,89 @@ test('detects whether the view is still at the fitted offset', () => {
 	assert.equal(isContentFitOffset(140, 0.1, 0.9, 1000, 800), false);
 	// The page fits in the viewport, so it can't have been panned
 	assert.equal(isContentFitOffset(-50, 0.1, 0.9, 700, 800), true);
+});
+
+test('fits the width alone when a landscape viewport would shrink a tall page', () => {
+	let letter = { scale: 1, pageWidth: 816, pageHeight: 1056, bounds: [0.12, 0.09, 0.88, 0.91] };
+	let landscape = { viewportWidth: 1240, viewportHeight: 840 };
+	assert.equal(isContentFitWidthOnly({ ...letter, ...landscape }), true);
+	assert.equal(isContentFitWidthOnly({ ...letter, ...landscape, margin: 0.08 }), true);
+	// The scale the page is currently shown at doesn't matter
+	assert.equal(isContentFitWidthOnly({ ...letter, ...landscape, scale: 3 }), true);
+	// A square page would still leave a third of the width empty
+	assert.equal(isContentFitWidthOnly({ ...letter, ...landscape, pageHeight: 816 }), true);
+	// Slides fill most of the width when fitted whole
+	let slide = { scale: 1, pageWidth: 960, pageHeight: 720, bounds: [0.05, 0.05, 0.95, 0.95] };
+	assert.equal(isContentFitWidthOnly({ ...slide, ...landscape }), false);
+	assert.equal(isContentFitWidthOnly({ ...slide, ...landscape, pageHeight: 540 }), false);
+	// Portrait and square viewports always fit both dimensions
+	assert.equal(isContentFitWidthOnly({ ...letter, viewportWidth: 930, viewportHeight: 1150 }), false);
+	assert.equal(isContentFitWidthOnly({ ...letter, viewportWidth: 600, viewportHeight: 1150 }), false);
+	assert.equal(isContentFitWidthOnly({ ...letter, viewportWidth: 900, viewportHeight: 900 }), false);
+	assert.equal(isContentFitWidthOnly({ ...letter, ...landscape, bounds: [0.5, 0.5, 0.5, 0.5] }), false);
+});
+
+test('gets the scroll range that shows the content from start to end', () => {
+	assert.deepEqual(getContentFitScrollRange(0.1, 0.9, 2000, 800, 20), { min: 180, max: 1020 });
+	assert.deepEqual(getContentFitScrollRange(0.1, 0.9, 2000, 800), { min: 200, max: 1000 });
+	// Constrained to the page
+	assert.deepEqual(getContentFitScrollRange(0, 1, 2000, 800, 20), { min: 0, max: 1200 });
+	// The page fits in the viewport
+	assert.deepEqual(getContentFitScrollRange(0.1, 0.9, 700, 800, 20), { min: 0, max: 0 });
+	// The content fits in the viewport
+	assert.deepEqual(getContentFitScrollRange(0.4, 0.6, 2000, 800), { min: 800, max: 800 });
+});
+
+test('steps through the scroll range and reports its ends', () => {
+	// 90% of the viewport while more than 95% of it remains
+	assert.equal(getContentFitStep(100, 1, 100, 2000, 800), 820);
+	assert.equal(getContentFitStep(2000, -1, 100, 2000, 800), 1280);
+	assert.equal(getContentFitStep(1239, 1, 100, 2000, 800), 1959);
+	// Otherwise straight to the end, so there is no tiny last step
+	assert.equal(getContentFitStep(1240, 1, 100, 2000, 800), 2000);
+	assert.equal(getContentFitStep(860, -1, 100, 2000, 800), 100);
+	assert.equal(getContentFitStep(1997, 1, 100, 2000, 800), 2000);
+	// At the end, within the tolerance, or scrolled past it
+	assert.equal(getContentFitStep(2000, 1, 100, 2000, 800), null);
+	assert.equal(getContentFitStep(1998, 1, 100, 2000, 800), null);
+	assert.equal(getContentFitStep(2050, 1, 100, 2000, 800), null);
+	assert.equal(getContentFitStep(100, -1, 100, 2000, 800), null);
+	assert.equal(getContentFitStep(102, -1, 100, 2000, 800), null);
+	assert.equal(getContentFitStep(50, -1, 100, 2000, 800), null);
+	// Scrolled past one end, the other direction still steps
+	assert.equal(getContentFitStep(50, 1, 100, 2000, 800), 770);
+	// The content fits in the viewport
+	assert.equal(getContentFitStep(800, 1, 800, 800, 800), null);
+	assert.equal(getContentFitStep(800, -1, 800, 800, 800), null);
+	assert.equal(getContentFitStep(100, 1, 100, 2000, 0), null);
+});
+
+test('detects when the viewport has outgrown a fit', () => {
+	let portrait = { width: 930, height: 1150 };
+	// A fit of both dimensions is redone when either side grows
+	assert.equal(isContentFitOutgrown(portrait, 1240, 840), true);
+	assert.equal(isContentFitOutgrown(portrait, 930, 1240), true);
+	assert.equal(isContentFitOutgrown(portrait, 930, 1100), false);
+	assert.equal(isContentFitOutgrown(portrait, 931, 1151), false);
+	assert.equal(isContentFitOutgrown(portrait, 900, 1150), false);
+
+	// A fit of the width alone ignores the bars hiding and showing
+	let landscape = { width: 1240, height: 840, widthOnly: true };
+	assert.equal(isContentFitOutgrown(landscape, 1240, 930), false);
+	assert.equal(isContentFitOutgrown(landscape, 1240, 800), false);
+	assert.equal(isContentFitOutgrown(landscape, 1300, 840), true);
+	// A sidebar opening
+	assert.equal(isContentFitOutgrown(landscape, 910, 840), false);
+	// Turned back to portrait
+	assert.equal(isContentFitOutgrown(landscape, 930, 1240), true);
+	// The bars hiding next to a sidebar that was already open
+	let besideSidebar = { ...landscape, seenWidth: 908 };
+	assert.equal(isContentFitOutgrown(besideSidebar, 908, 930), false);
+	assert.equal(isContentFitOutgrown(besideSidebar, 1240, 930), false);
+	assert.equal(isContentFitOutgrown(besideSidebar, 598, 1150), true);
+
+	let portraitWidthOnly = { ...portrait, widthOnly: true };
+	assert.equal(isContentFitOutgrown(portraitWidthOnly, 930, 1240), false);
+	assert.equal(isContentFitOutgrown(portraitWidthOnly, 930, 700), false);
+	assert.equal(isContentFitOutgrown(portraitWidthOnly, 1240, 840), true);
 });

@@ -90,9 +90,13 @@ import {
 	getContentFitMarginPx,
 	getContentFitOffset,
 	getContentFitScale,
+	getContentFitScrollRange,
+	getContentFitStep,
 	getInkBounds,
 	getSamplePageIndexes,
 	isContentFitOffset,
+	isContentFitOutgrown,
+	isContentFitWidthOnly,
 } from './content-fit.mjs';
 
 // How many recently used off-screen pages to keep rendered, in addition to the
@@ -1972,7 +1976,7 @@ class PDFView {
 		let vertical = viewer.scrollMode !== HORIZONTAL_SCROLL_MODE;
 		let { div } = pageView;
 		let topFraction = (container.scrollTop - div.offsetTop - div.clientTop) / div.clientHeight;
-		let scale = getContentFitScale({
+		let fitOptions = {
 			scale: viewer.currentScale,
 			pageWidth: div.clientWidth,
 			pageHeight: div.clientHeight,
@@ -1980,9 +1984,12 @@ class PDFView {
 			viewportWidth: container.clientWidth,
 			viewportHeight: container.clientHeight,
 			margin,
-			// In vertical scrolling the reader scrolls through the height anyway
-			fitHeight: !vertical,
-		});
+		};
+		// In vertical scrolling the reader scrolls through the height anyway. A landscape
+		// viewport would shrink a portrait page to its height, so there the width alone
+		// is fitted and edge taps step through the page, see _navigateToPage()
+		let widthOnly = vertical || isContentFitWidthOnly(fitOptions);
+		let scale = getContentFitScale({ ...fitOptions, fitHeight: !widthOnly });
 		if (!scale) {
 			return false;
 		}
@@ -2002,6 +2009,14 @@ class PDFView {
 				: topFraction * div.clientHeight;
 			container.scrollTop = div.offsetTop + div.clientTop + Math.max(0, top);
 		}
+		else if (widthOnly) {
+			let { min, max } = getContentFitScrollRange(bounds[1], bounds[3], div.clientHeight, clientHeight,
+				getContentFitMarginPx(margin, clientWidth, clientHeight));
+			// Keep the reading position within the content. Coming from a fit of
+			// both dimensions, that is the top of the content
+			container.scrollTop = div.offsetTop + div.clientTop
+				+ Math.max(min, Math.min(topFraction * div.clientHeight, max));
+		}
 		else if (div.clientHeight > clientHeight) {
 			container.scrollTop = div.offsetTop + div.clientTop
 				+ getContentFitOffset(bounds[1], bounds[3], div.clientHeight, clientHeight);
@@ -2012,13 +2027,16 @@ class PDFView {
 			scale: viewer.currentScale,
 			width: clientWidth,
 			height: clientHeight,
+			// The height wasn't fitted
+			widthOnly,
+			scrollMode: viewer.scrollMode,
 		};
 		return true;
 	}
 
 	// Whether the view still shows the content fit, i.e. the user hasn't zoomed or
-	// panned since. Scrolling through a page in vertical scroll mode and turning
-	// pages keep the fit
+	// panned since. Scrolling through a page in vertical scroll mode or in a fit
+	// of the width alone, and turning pages, keep the fit
 	_isAtContentFit() {
 		let fit = this._appliedContentFit;
 		let viewer = this._iframeWindow.PDFViewerApplication.pdfViewer;
@@ -2033,14 +2051,15 @@ class PDFView {
 		let { bounds } = fit;
 		return isContentFitOffset(container.scrollLeft - div.offsetLeft - div.clientLeft,
 			bounds[0], bounds[2], div.clientWidth, fit.width)
-			&& (viewer.scrollMode !== HORIZONTAL_SCROLL_MODE
+			&& (viewer.scrollMode !== HORIZONTAL_SCROLL_MODE || fit.widthOnly
 				|| isContentFitOffset(container.scrollTop - div.offsetTop - div.clientTop,
 					bounds[1], bounds[3], div.clientHeight, fit.height));
 	}
 
 	// The viewport grows when the Android top bar hides. Refit an unchanged fit
 	// to the larger viewport, but not when it shrinks again, so toggling the
-	// bars doesn't re-zoom (and redraw an e-ink screen) every time
+	// bars doesn't re-zoom (and redraw an e-ink screen) every time. A fit of the
+	// width alone ignores the height, see isContentFitOutgrown()
 	_handleContentFitResize() {
 		let fit = this._appliedContentFit;
 		if (!fit) {
@@ -2058,8 +2077,11 @@ class PDFView {
 				return;
 			}
 			let { clientWidth, clientHeight } = viewer.container;
-			if (clientWidth > fit.width + 1 || clientHeight > fit.height + 1) {
+			if (isContentFitOutgrown(fit, clientWidth, clientHeight)) {
 				this.fitToContent({ margin: fit.margin });
+			}
+			else {
+				fit.seenWidth = clientWidth;
 			}
 		});
 	}
@@ -2667,10 +2689,35 @@ class PDFView {
 		this._cancelPendingPageTurn();
 		let request = this._pendingPageTurn = { directions: direction ? [direction] : null };
 		let { container } = viewer;
+		// With the content fitted to the width of a landscape viewport, edge taps
+		// step through the page before turning it, see fitToContent(). A fit left
+		// over from vertical scroll mode doesn't count
+		let fit = this._appliedContentFit;
+		if (!fit?.widthOnly || fit.scale !== viewer.currentScale
+				|| mode !== HORIZONTAL_SCROLL_MODE || fit.scrollMode !== mode) {
+			fit = null;
+		}
+		// The margin is the one the fit positioned the page with, as the bars
+		// hiding doesn't redo the fit
+		let getStepRange = div => getContentFitScrollRange(
+			fit.bounds[1], fit.bounds[3], div.clientHeight, container.clientHeight,
+			getContentFitMarginPx(fit.margin, fit.width, fit.height)
+		);
 		try {
 			do {
 				if (direction) {
 					direction = request.directions.shift();
+					let current = fit && viewer.getPageView(viewer.currentPageNumber - 1);
+					if (current?.pdfPage) {
+						let pageTop = current.div.offsetTop + current.div.clientTop;
+						let { min, max } = getStepRange(current.div);
+						let step = getContentFitStep(container.scrollTop - pageTop, direction, min, max,
+							container.clientHeight);
+						if (step !== null) {
+							container.scrollTop = pageTop + step;
+							continue;
+						}
+					}
 					pageIndex = viewer.currentPageNumber - 1 + direction;
 				}
 				let from = viewer.getPageView(viewer.currentPageNumber - 1);
@@ -2736,6 +2783,11 @@ class PDFView {
 						+ Math.max(0, Math.min(left, div.clientWidth - container.clientWidth));
 				}
 				if (div.clientHeight > container.clientHeight) {
+					if (fit && page !== from) {
+						// A new page starts at the top of its content, or at the bottom when going back
+						let { min, max } = getStepRange(div);
+						top = direction < 0 ? max : min;
+					}
 					container.scrollTop = div.offsetTop + div.clientTop
 						+ Math.max(0, Math.min(top, div.clientHeight - container.clientHeight));
 				}
